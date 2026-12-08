@@ -1,0 +1,101 @@
+# Databricks Asset Bundles（DABs）
+# インフラ（ジョブ・パイプライン）とコードを Git で一緒に管理し、dev / prod へ同じ定義でデプロイする。
+#
+#   databricks bundle validate
+#   databricks bundle deploy -t dev
+#   databricks bundle run mfg_e2e_job -t dev
+#
+# 他クラウドとの違い: Terraform / CloudFormation / ARM で個別に書くリソース定義と、
+# ノートブック等のコード配布を1つの YAML + CLI で扱える（内部的には Terraform ベース）。
+
+bundle:
+  name: mfg_predictive_maintenance
+
+variables:
+  catalog:
+    description: Unity Catalog のカタログ名
+    default: mfg_demo
+  schema:
+    description: スキーマ名
+    default: predictive_maintenance
+
+resources:
+  pipelines:
+    mfg_sensor_pipeline:
+      name: mfg-sensor-pipeline
+      catalog: ${var.catalog}
+      schema: ${var.schema}
+      serverless: true          # サーバーレス: クラスタ設定・オートスケール調整が不要
+      photon: true
+      continuous: false         # true にすると常時ストリーミング
+      configuration:
+        catalog: ${var.catalog}
+        schema: ${var.schema}
+      libraries:
+        - file:
+            path: ./src/pipelines/sensor_pipeline.py
+
+  jobs:
+    mfg_e2e_job:
+      name: mfg-predictive-maintenance-e2e
+      parameters:                # ジョブパラメータは同名のノートブックウィジェットへ自動で渡る
+        - name: catalog
+          default: ${var.catalog}
+        - name: schema
+          default: ${var.schema}
+      # compute 未指定 → サーバーレスジョブとして実行
+      tasks:
+        - task_key: setup
+          notebook_task:
+            notebook_path: ./src/00_setup.py
+
+        - task_key: ingest_bronze
+          depends_on: [{ task_key: setup }]
+          max_retries: 1           # Auto Loader のスキーマ進化による停止をリトライで吸収
+          notebook_task:
+            notebook_path: ./src/01_ingest_autoloader.py
+
+        - task_key: silver_gold_pipeline
+          depends_on: [{ task_key: ingest_bronze }]
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.mfg_sensor_pipeline.id}
+
+        - task_key: delta_features
+          depends_on: [{ task_key: setup }]
+          notebook_task:
+            notebook_path: ./src/03_delta_lake_features.py
+
+        - task_key: train_and_score
+          depends_on: [{ task_key: silver_gold_pipeline }]
+          notebook_task:
+            notebook_path: ./src/04_ml_mlflow.py
+
+        - task_key: genai_enrich
+          depends_on:
+            - task_key: delta_features
+            - task_key: train_and_score
+          notebook_task:
+            notebook_path: ./src/05_genai_sql.py
+
+        - task_key: governance
+          depends_on: [{ task_key: genai_enrich }]
+          notebook_task:
+            notebook_path: ./src/06_governance_sharing.py
+
+      # 例: 毎朝6時に実行（デモでは一時停止状態でデプロイ）
+      schedule:
+        quartz_cron_expression: "0 0 6 * * ?"
+        timezone_id: Asia/Tokyo
+        pause_status: PAUSED
+
+targets:
+  dev:
+    mode: development        # リソース名に [dev ユーザー名] が付き、スケジュールも自動停止
+    default: true
+
+  prod:
+    mode: production
+    variables:
+      catalog: mfg_prod
+    # workspace:
+    #   host: https://<prod-workspace>.cloud.databricks.com
